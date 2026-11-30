@@ -113,8 +113,8 @@ from dlt.sources.sql_database import sql_database
 from dlt.destinations.adapters import bigquery_adapter
 from dlt.destinations.exceptions import DatabaseUndefinedRelation
 from dlt.destinations.impl.bigquery import sql_client as bq_sql_client
-from sqlalchemy import event, create_engine, Column, literal_column
-from sqlalchemy.dialects import mysql
+from sqlalchemy import event, create_engine, Column, literal_column, cast, func
+from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.engine import Engine
 from sqlalchemy.sql import sqltypes
 from google.cloud import secretmanager
@@ -408,6 +408,12 @@ def run_pipeline():
                     Column("dlt_cursor", sqltypes.DateTime, nullable=True)
                 )
 
+        def type_adapter_callback(sql_type):
+            """INTERVAL PostgreSQL déclaré DOUBLE (secondes), cf. query_adapter_callback."""
+            if isinstance(sql_type, postgresql.INTERVAL):
+                return sqltypes.Double()
+            return sql_type
+
         def query_adapter_callback(query, table, incremental=None, engine=None):
             """Pour les tables en incremental_coalesce : ajoute coalesce(col1, col2, ...)
             AS dlt_cursor et filtre côté serveur (WHERE coalesce(...) >= start_value).
@@ -434,6 +440,21 @@ def run_pipeline():
                     *[
                         (c + literal_column("0e0")).label(c.name)
                         if isinstance(c.type, mysql.FLOAT)
+                        else c
+                        for c in query.selected_columns
+                    ]
+                )
+
+            # PostgreSQL : un INTERVAL arrive en timedelta -> arrow duration[us],
+            # type refusé par dlt (UnsupportedArrowTypeException). Converti en
+            # secondes (DOUBLE) côté serveur ; le schéma suit via type_adapter_callback.
+            if hasattr(query, "selected_columns") and any(
+                isinstance(c.type, postgresql.INTERVAL) for c in query.selected_columns
+            ):
+                query = query.with_only_columns(
+                    *[
+                        cast(func.extract("epoch", c), sqltypes.Double).label(c.name)
+                        if isinstance(c.type, postgresql.INTERVAL)
                         else c
                         for c in query.selected_columns
                     ]
@@ -539,6 +560,7 @@ def run_pipeline():
             table_names=final_discovery_names,  # On limite la réflexion à ces tables uniquement
             table_adapter_callback=table_adapter_callback,
             query_adapter_callback=query_adapter_callback,
+            type_adapter_callback=type_adapter_callback,
         )
 
         # On renomme la source pour forcer dlt à ignorer l'ancien schéma pollué
